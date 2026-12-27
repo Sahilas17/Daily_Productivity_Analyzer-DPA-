@@ -7,13 +7,15 @@ A powerful, beautiful productivity tracking app with AI-powered insights via Gem
 - ✅ **Punch In / Punch Out** — Track work sessions with precise timestamps
 - ✅ **Daily Task Logger** — Log activities by category (Work, Learning, Health, Personal, Creative, Admin)
 - ✅ **Productivity Score** — Auto-calculated daily score based on tasks, time & diversity
-- ✅ **2-Hour Notifications** — Browser reminders to log what you've done (configurable interval)
+- ✅ **Periodic Check-ins** — Browser reminders to log what you've done at a custom interval from 15 minutes to 24 hours
+- ✅ **AI Check-in Follow-up** — Review the latest activities and receive a specific next-action suggestion
+- ✅ **Daily / Weekly / Monthly Reports** — Review scores, work hours, task volume, category patterns, and AI recommendations
 - ✅ **AI Insights** — Powered by Gemini: daily analysis, recommendations, monthly review
 - ✅ **Monthly Heatmap** — Visual calendar showing your productivity every day
 - ✅ **Category Breakdown** — See where you spend your time monthly
 - ✅ **Productivity Streak** — Consecutive productive days counter
 - ✅ **Export Data** — Download all your data as JSON
-- ✅ **Works Offline** — All data saved locally in your browser
+- ✅ **Local-first Data** — Activities and reports are stored in your browser
 
 ## Quick Start
 
@@ -58,7 +60,46 @@ vercel
    - Daily insights (Dashboard → ↻ Refresh)
    - Recommendations (Dashboard → ✦ Get Recommendations)
    - Monthly analysis (Monthly → Get AI Analysis)
-   - 2-hour check-in analysis
+   - Periodic check-in analysis
+
+## Check-ins and Reports
+
+- Enable browser notifications in **Settings**, then choose a custom interval in hours.
+- The app opens a check-in prompt at each interval and asks what you accomplished.
+- Submitted activities are saved as tasks, and Gemini provides an acknowledgment, pattern, and next-action suggestion.
+- Open **Reports** to generate daily, rolling 7-day weekly, or current-month summaries.
+
+Browser notifications are available while the app page is open. Reliable notifications while the browser is completely closed require a service worker plus a backend push service.
+
+## Closed-browser push notifications on Vercel
+
+The repository includes Vercel serverless APIs, a service worker, and a one-minute cron.
+
+1. Install the Vercel CLI and deploy:
+   ```bash
+   npm install
+   npx vercel
+   ```
+2. Add a Vercel KV/Redis store to the project.
+3. Add these environment variables in Vercel:
+   - `VAPID_PUBLIC_KEY`
+   - `VAPID_PRIVATE_KEY`
+   - `VAPID_SUBJECT` — for example `mailto:you@example.com`
+   - `CRON_SECRET` — a long random secret
+   - `APP_URL` — the app URL opened when a notification is clicked
+   - `APP_ORIGIN` — the app origin allowed to call the API, for example `https://sahilas17.github.io`
+4. Generate VAPID keys:
+   ```bash
+   npx web-push generate-vapid-keys
+   ```
+5. In the app's **Settings**, enter the Vercel deployment URL and save it.
+6. Click **Enable Notifications**, then **Send Test Notification**.
+
+The push API URL must be the Vercel deployment domain, for example `https://your-project.vercel.app`. If the app itself is deployed to Vercel, leave the API URL blank.
+
+Vercel cron frequency depends on your plan. The included cron runs every minute, but a free/Hobby plan may restrict cron frequency. The backend stores each subscription and interval in Vercel KV/Redis.
+
+The key is held in memory only for the current page session and is cleared on reload. A static browser app cannot keep a Gemini key secret from browser scripts; a backend/proxy is required for true server-side secret protection.
 
 ## Where is Data Stored?
 
@@ -75,11 +116,10 @@ All data is stored in your **browser's localStorage** under keys prefixed with `
 | `dpa_sessions_YYYY-MM-DD` | Punch in/out sessions |
 | `dpa_day_YYYY-MM-DD` | Daily score summary |
 | `dpa_profile` | Your name, role, goal hours |
-| `dpa_geminiKey` | Your Gemini API key |
 | `dpa_notifEnabled` | Notification preference |
 
 ## Tech Stack
 - Pure HTML + CSS + JavaScript (no framework, no build step)
-- Gemini 1.5 Flash API for AI features
+- Gemini 2.5 Flash API for AI features
 - localStorage for data persistence
-- Browser Notifications API for 2-hour reminders
+- Browser Notifications API for configurable check-in reminders

@@ -16,6 +16,140 @@ const APP = {
     return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
   },
 
+  getDateKey(date) {
+    return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+  },
+
+  getPushApiBase() {
+    return (this.load('pushApiBase', '') || '').replace(/\/+$/, '');
+  },
+
+  getPushApiUrl(path) {
+    return `${this.getPushApiBase()}${path}`;
+  },
+
+  urlBase64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - base64String.length % 4) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(base64);
+    return Uint8Array.from([...raw].map(char => char.charCodeAt(0)));
+  },
+
+  async savePushSubscription(subscription) {
+    const intervalMinutes = this.load('notifInterval', 120);
+    const response = await fetch(this.getPushApiUrl('/api/subscribe'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscription, intervalMinutes })
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error || `Push API returned ${response.status}.`);
+    }
+    this.state.pushSubscription = subscription;
+  },
+
+  async syncPushSubscription() {
+    let subscription = this.state.pushSubscription;
+    if (!subscription) {
+      const registration = await navigator.serviceWorker.getRegistration();
+      subscription = registration ? await registration.pushManager.getSubscription() : null;
+    }
+    if (subscription) await this.savePushSubscription(subscription);
+  },
+
+  async enablePushNotifications() {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      this.updateNotificationDiagnostic('This browser does not support web push.');
+      return false;
+    }
+    try {
+      const registration = await navigator.serviceWorker.register('sw.js');
+      await navigator.serviceWorker.ready;
+      let permission = Notification.permission;
+      if (permission !== 'granted') permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        this.updateNotificationDiagnostic(`Notification permission is ${permission}.`);
+        return false;
+      }
+
+      const keyResponse = await fetch(this.getPushApiUrl('/api/vapid-public-key'));
+      if (!keyResponse.ok) throw new Error('Could not load the push API public key.');
+      const { publicKey } = await keyResponse.json();
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: this.urlBase64ToUint8Array(publicKey)
+        });
+      }
+      await this.savePushSubscription(subscription);
+      this.save('pushEnabled', true);
+      this.updateNotificationDiagnostic('Closed-browser push notifications are enabled.');
+      return true;
+    } catch (error) {
+      this.updateNotificationDiagnostic(`Push setup failed: ${error.message}`);
+      return false;
+    }
+  },
+
+  async testPushNotification() {
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (!registration) {
+        this.updateNotificationDiagnostic('Enable push notifications before running the test.');
+        return false;
+      }
+      const subscription = await registration.pushManager.getSubscription();
+      if (!subscription) return false;
+      const response = await fetch(this.getPushApiUrl('/api/test'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ subscription })
+      });
+      if (!response.ok) throw new Error(`Push API returned ${response.status}.`);
+      this.updateNotificationDiagnostic('Push test sent successfully.');
+      return true;
+    } catch (error) {
+      this.updateNotificationDiagnostic(`Push test failed: ${error.message}`);
+      return false;
+    }
+  },
+
+  async unsubscribePushNotifications() {
+    try {
+      const registration = await navigator.serviceWorker.getRegistration();
+      if (!registration) {
+        this.save('pushEnabled', false);
+        this.updateNotificationDiagnostic('Push notifications disabled.');
+        return;
+      }
+      const subscription = await registration.pushManager.getSubscription();
+      if (subscription) {
+        await fetch(this.getPushApiUrl('/api/subscribe'), {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ subscription })
+        });
+        await subscription.unsubscribe();
+      }
+      this.save('pushEnabled', false);
+      this.updateNotificationDiagnostic('Push notifications disabled.');
+    } catch (error) {
+      this.updateNotificationDiagnostic(`Push disable failed: ${error.message}`);
+    }
+  },
+
+  escapeHTML(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#039;'
+    })[char]);
+  },
+
   // ============================================================
   // PHASE 1: SPLASH SCREEN
   // ============================================================
@@ -101,7 +235,7 @@ const APP = {
     document.getElementById('ob-next-2').addEventListener('click', () => {
       const key = document.getElementById('ob-key').value.trim();
       if (!key) return this.showToast('Please enter your API key!', 'warn');
-      this.save('geminiKey', key);
+      this.state.geminiKey = key;
       goTo(3);
     });
     document.getElementById('ob-back-2').addEventListener('click', () => goTo(1));
@@ -155,11 +289,12 @@ const APP = {
     this.setupMonthly();
     this.setupSettings();
     this.setupCheckinModal();
+    this.setupReports();
     this.setupMenuToggle();
     this.setupRoadmapPage();
     this.updateDashboard();
     this.renderTodayTasks();
-    this.scheduleNotification();
+    this.scheduleNotification(false);
     this.updateGreeting();
     this.renderCalendar();
     this.updateMonthlyStats();
@@ -174,6 +309,13 @@ const APP = {
   },
 
   loadAllState() {
+    // Older versions persisted the Gemini key. Remove it so credentials
+    // remain session-only from this version onward.
+    try {
+      localStorage.removeItem('dpa_geminiKey');
+    } catch (e) {
+      console.error('Unable to remove legacy Gemini key from storage.', e);
+    }
     const todayKey = this.getTodayKey();
     this.state = this.state || {};
     this.state.sessions = this.load(`sessions_${todayKey}`, []);
@@ -197,6 +339,10 @@ const APP = {
         document.getElementById('sidebar').classList.remove('open');
       });
     });
+    document.getElementById('noRoadmapLink').addEventListener('click', e => {
+      e.preventDefault();
+      this.switchTab('roadmap');
+    });
   },
 
   switchTab(tab) {
@@ -210,6 +356,7 @@ const APP = {
     if (tab === 'monthly') { this.renderCalendar(); this.updateMonthlyStats(); }
     if (tab === 'dashboard') { this.updateDashboard(); this.updateRoadmapDashboard(); }
     if (tab === 'roadmap') { this.renderRoadmapPage(); }
+    if (tab === 'reports') { this.updateReportPreview(); }
     if (tab === 'settings') { this.loadSettingsForm(); }
   },
 
@@ -429,17 +576,18 @@ const APP = {
       div.className = `task-item ${task.cat}`;
       div.innerHTML = `
         <div class="task-meta">
-          <div class="task-title-text">${task.title}</div>
-          ${task.desc ? `<div class="task-desc-text">${task.desc}</div>` : ''}
+          <div class="task-title-text">${this.escapeHTML(task.title)}</div>
+          ${task.desc ? `<div class="task-desc-text">${this.escapeHTML(task.desc)}</div>` : ''}
           <div class="task-tags">
-            <span class="task-tag">${this.catLabel(task.cat)}</span>
-            ${task.dur ? `<span class="task-tag">⏱ ${task.dur}m</span>` : ''}
+            <span class="task-tag">${this.escapeHTML(this.catLabel(task.cat))}</span>
+            ${task.dur ? `<span class="task-tag">⏱ ${this.escapeHTML(task.dur)}m</span>` : ''}
             ${task.linkedTopic ? `<span class="task-tag" style="border-color:var(--accent2);color:var(--accent2)">📚 Roadmap</span>` : ''}
             <span class="task-tag">${new Date(task.time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span>
           </div>
         </div>
-        <button class="task-delete" onclick="APP.deleteTask(${task.id})">✕</button>`;
+        <button class="task-delete">✕</button>`;
       list.appendChild(div);
+      div.querySelector('.task-delete').addEventListener('click', () => this.deleteTask(task.id));
     });
     this.updateScoreBreakdown();
   },
@@ -631,13 +779,16 @@ const APP = {
   // GEMINI AI
   // ============================================================
   async callGemini(prompt, systemContext = '') {
-    const key = this.load('geminiKey', '');
+    const key = this.state.geminiKey || '';
     if (!key) return '⚠ Add your Gemini API key in Settings to enable AI features.';
     try {
       const fullPrompt = systemContext ? `${systemContext}\n\n${prompt}` : prompt;
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${key}`, {
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': key
+        },
         body: JSON.stringify({ contents: [{ parts: [{ text: fullPrompt }] }] })
       });
       const data = await res.json();
@@ -687,7 +838,7 @@ const APP = {
       `Give 4 specific, actionable recommendations for the rest of today. Include study suggestions from the roadmap if available. Each on its own line starting with an emoji. Be very concise.\n${nextTopics}`,
       ctx
     );
-    el.innerHTML = result.split('\n').filter(l => l.trim()).map(l => `<div class="rec-item">${l}</div>`).join('');
+    el.innerHTML = result.split('\n').filter(l => l.trim()).map(l => `<div class="rec-item">${this.escapeHTML(l)}</div>`).join('');
   },
 
   // ============================================================
@@ -841,12 +992,12 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
       const card = document.createElement('div');
       card.className = 'phase-card';
       card.innerHTML = `
-        <div class="phase-header" onclick="APP.togglePhase('phase-body-${pi}', this)">
+        <div class="phase-header">
           <div class="phase-title-wrap">
             <div class="phase-number ${phaseComplete ? 'done' : ''}">${phaseComplete ? '✓' : pi+1}</div>
             <div>
-              <div class="phase-title">${phase.title}</div>
-              <div class="phase-subtitle">${phase.subtitle || ''} ${phase.weeks ? '· '+phase.weeks : ''}</div>
+              <div class="phase-title">${this.escapeHTML(phase.title)}</div>
+              <div class="phase-subtitle">${this.escapeHTML(phase.subtitle || '')} ${phase.weeks ? '· '+this.escapeHTML(phase.weeks) : ''}</div>
             </div>
           </div>
           <div class="phase-right">
@@ -855,11 +1006,13 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
           </div>
         </div>
         <div class="phase-body ${pi === 0 ? 'open' : ''}" id="phase-body-${pi}">
-          ${phase.description ? `<div class="phase-desc">${phase.description}</div>` : ''}
+          ${phase.description ? `<div class="phase-desc">${this.escapeHTML(phase.description)}</div>` : ''}
           <div class="phase-bar-wrap"><div class="phase-bar" style="width:${phasePct}%"></div></div>
           <div class="topics-list" id="topics-${pi}"></div>
         </div>`;
       container.appendChild(card);
+      const header = card.querySelector('.phase-header');
+      header.addEventListener('click', () => this.togglePhase(`phase-body-${pi}`, header));
 
       // Set initial chevron state
       if (pi === 0) document.getElementById(`chevron-${pi}`).classList.add('open');
@@ -872,17 +1025,18 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
         div.className = `topic-item ${topic.completed ? 'completed' : ''}`;
         div.id = `topic-el-${topic.id}`;
         div.innerHTML = `
-          <div class="topic-check ${topic.completed ? 'checked' : ''}" onclick="APP.toggleTopic('${topic.id}')">${topic.completed ? '✓' : ''}</div>
+          <div class="topic-check ${topic.completed ? 'checked' : ''}">${topic.completed ? '✓' : ''}</div>
           <div class="topic-info">
-            <div class="topic-name">${topic.name} ${isNext ? '<span style="color:var(--accent2);font-size:.7rem">← NEXT</span>' : ''}</div>
-            ${topic.desc ? `<div class="topic-desc">${topic.desc}</div>` : ''}
+            <div class="topic-name">${this.escapeHTML(topic.name)} ${isNext ? '<span style="color:var(--accent2);font-size:.7rem">← NEXT</span>' : ''}</div>
+            ${topic.desc ? `<div class="topic-desc">${this.escapeHTML(topic.desc)}</div>` : ''}
             <div class="topic-meta">
-              ${topic.hours ? `<span class="topic-tag">⏱ ~${topic.hours}h</span>` : ''}
-              ${topic.resources ? `<span class="topic-tag">📚 ${topic.resources}</span>` : ''}
+              ${topic.hours ? `<span class="topic-tag">⏱ ~${this.escapeHTML(topic.hours)}h</span>` : ''}
+              ${topic.resources ? `<span class="topic-tag">📚 ${this.escapeHTML(topic.resources)}</span>` : ''}
               ${isNext ? `<span class="topic-tag topic-next-badge">Study Next</span>` : ''}
             </div>
           </div>`;
         topicsContainer.appendChild(div);
+        div.querySelector('.topic-check').addEventListener('click', () => this.toggleTopic(topic.id));
       });
     });
 
@@ -949,6 +1103,99 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
       this.renderCalendar(); this.updateMonthlyStats();
     });
     document.getElementById('getMonthlyAnalysis').addEventListener('click', () => this.getMonthlyAiAnalysis());
+  },
+
+  setupReports() {
+    document.getElementById('generateReportBtn').addEventListener('click', () => this.generateReport());
+    document.getElementById('reportPeriod').addEventListener('change', () => this.updateReportPreview());
+    this.updateReportPreview();
+  },
+
+  getReportData(period) {
+    const now = new Date();
+    const dates = [];
+
+    if (period === 'daily') {
+      dates.push(new Date(now));
+    } else if (period === 'weekly') {
+      for (let i = 6; i >= 0; i--) {
+        const date = new Date(now);
+        date.setDate(date.getDate() - i);
+        dates.push(date);
+      }
+    } else {
+      const year = now.getFullYear();
+      const month = now.getMonth();
+      const days = new Date(year, month + 1, 0).getDate();
+      for (let day = 1; day <= days; day++) dates.push(new Date(year, month, day));
+    }
+
+    const dayData = dates.map(date => ({
+      date,
+      key: this.getDateKey(date),
+      data: this.load(`day_${this.getDateKey(date)}`, null)
+    })).filter(day => day.data);
+
+    const tasks = dates.flatMap(date => this.load(`tasks_${this.getDateKey(date)}`, []));
+    const scores = dayData.map(day => day.data.score || 0);
+    const categoryCounts = {};
+    tasks.forEach(task => {
+      categoryCounts[task.cat] = (categoryCounts[task.cat] || 0) + 1;
+    });
+
+    return {
+      period,
+      dates,
+      dayData,
+      tasks,
+      categoryCounts,
+      avgScore: scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 0,
+      totalHours: dayData.reduce((sum, day) => sum + (day.data.workedSecs || 0) / 3600, 0),
+      productiveDays: scores.filter(score => score >= 60).length,
+      trackedDays: dayData.length
+    };
+  },
+
+  updateReportPreview() {
+    const period = document.getElementById('reportPeriod').value;
+    const report = this.getReportData(period);
+    const labels = { daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly' };
+    document.getElementById('reportPeriodLabel').textContent = `${labels[period]} productivity report`;
+    document.getElementById('reportAvgScore').textContent = `${report.avgScore}%`;
+    document.getElementById('reportHours').textContent = `${report.totalHours.toFixed(1)}h`;
+    document.getElementById('reportTasks').textContent = report.tasks.length;
+    document.getElementById('reportDays').textContent = report.trackedDays;
+
+    const categorySummary = Object.entries(report.categoryCounts)
+      .sort((a, b) => b[1] - a[1])
+      .map(([cat, count]) => `${this.catLabel(cat)} (${count})`)
+      .join(' · ');
+    document.getElementById('reportCategorySummary').textContent =
+      categorySummary || 'No task categories recorded for this period.';
+  },
+
+  async generateReport() {
+    const period = document.getElementById('reportPeriod').value;
+    const report = this.getReportData(period);
+    const el = document.getElementById('reportAiAnalysis');
+    el.textContent = '⟳ Generating your productivity report...';
+    this.updateReportPreview();
+
+    const categorySummary = Object.entries(report.categoryCounts)
+      .sort((a, b) => b[1] - a[1])
+      .map(([cat, count]) => `${cat}: ${count}`)
+      .join(', ') || 'none';
+    const prompt = `Create a ${period} productivity report from this data:
+Days tracked: ${report.trackedDays}
+Average productivity score: ${report.avgScore}%
+Total work hours: ${report.totalHours.toFixed(1)}
+Productive days (score >= 60): ${report.productiveDays}
+Tasks logged: ${report.tasks.length}
+Task categories: ${categorySummary}
+
+Write 4-6 concise sentences covering: overall performance, strongest pattern, one concern, and 2 specific actionable suggestions for the next ${period === 'daily' ? 'day' : period === 'weekly' ? 'week' : 'month'}.`;
+
+    el.textContent = await this.callGemini(prompt, this.buildUserContext());
   },
 
   renderCalendar() {
@@ -1059,6 +1306,17 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
   // ============================================================
   setupCheckinModal() {
     document.getElementById('notifSubmit').addEventListener('click', async () => {
+      const submit = document.getElementById('notifSubmit');
+      if (submit.dataset.done === 'true') {
+        document.getElementById('notifModal').classList.remove('show');
+        submit.dataset.done = 'false';
+        submit.textContent = 'Log & Analyze ✦';
+        document.getElementById('notifTaskInput').value = '';
+        document.getElementById('notifTopicDone').checked = false;
+        document.getElementById('notifAiPanel').style.display = 'none';
+        return;
+      }
+
       const input = document.getElementById('notifTaskInput').value.trim();
       if (input) {
         input.split('\n').filter(l => l.trim()).forEach(line => {
@@ -1075,14 +1333,18 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
         this.updateDashboard();
         this.showToast('✓ Check-in logged!');
 
-        // Quick AI analysis
-        const ai = document.getElementById('aiInsight');
+        const aiPanel = document.getElementById('notifAiPanel');
+        const ai = document.getElementById('notifAiText');
+        aiPanel.style.display = 'block';
         ai.textContent = '⟳ Analyzing check-in...';
         const result = await this.callGemini(
-          `Quick feedback (1-2 sentences) on these activities logged in a work block: "${input}". Be encouraging.`,
+          `Review these activities from the latest work block: "${input}". Give 2-3 concise sentences: acknowledge progress, identify one useful pattern, and suggest one specific next action.`,
           this.buildUserContext()
         );
         ai.textContent = result;
+        submit.dataset.done = 'true';
+        submit.textContent = 'Done';
+        return;
       }
       document.getElementById('notifModal').classList.remove('show');
       document.getElementById('notifTaskInput').value = '';
@@ -1090,47 +1352,102 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
     });
     document.getElementById('notifSkip').addEventListener('click', () => {
       document.getElementById('notifModal').classList.remove('show');
+      document.getElementById('notifSubmit').dataset.done = 'false';
+      document.getElementById('notifSubmit').textContent = 'Log & Analyze ✦';
+      document.getElementById('notifAiPanel').style.display = 'none';
+      document.getElementById('notifTaskInput').value = '';
+      document.getElementById('notifTopicDone').checked = false;
     });
   },
 
-  scheduleNotification() {
+  scheduleNotification(resetTimer = true) {
     const savedInterval = this.load('notifInterval', 120);
     const enabled = this.load('notifEnabled', true);
     if (document.getElementById('notifToggle')) document.getElementById('notifToggle').checked = enabled;
-    if (document.getElementById('reminderInterval')) document.getElementById('reminderInterval').value = savedInterval;
-    if (this.state?.notifTimer) clearInterval(this.state.notifTimer);
+    if (document.getElementById('reminderInterval')) document.getElementById('reminderInterval').value = savedInterval / 60;
+    if (this.state?.notifTimer) clearTimeout(this.state.notifTimer);
     if (!enabled) return;
     if (!this.state) this.state = {};
     const intervalMs = savedInterval * 60 * 1000;
-    this.state.notifTimer = setInterval(() => {
-      if (!this.load('notifEnabled', true) || !this.state.isPunchedIn) return;
-      const mins = this.load('notifInterval', 120);
-      const label = mins >= 60 ? `${Math.round(mins/60)}-hour` : `${mins}-minute`;
-      document.getElementById('notifInterval').textContent = label;
+    let nextAt = this.load('notifNextAt', null);
+    if (resetTimer || !nextAt) {
+      nextAt = Date.now() + intervalMs;
+      this.save('notifNextAt', nextAt);
+    }
+    const delay = Math.max(0, nextAt - Date.now());
+    this.state.notifTimer = setTimeout(() => this.runNotificationCheck(), delay);
 
-      // Populate roadmap topics in notif modal
-      const roadmap = this.load('roadmap', null);
-      const notifRow = document.getElementById('notifStudyRow');
-      const topicSel = document.getElementById('notifTopicSelect');
-      if (roadmap) {
-        notifRow.style.display = 'block';
-        topicSel.innerHTML = '';
-        roadmap.phases.flatMap(p => p.topics).filter(t => !t.completed).slice(0, 8).forEach(t => {
-          const opt = document.createElement('option');
-          opt.value = t.id; opt.textContent = t.name;
-          topicSel.appendChild(opt);
-        });
-      } else {
-        notifRow.style.display = 'none';
-      }
+    if (!this.state.notificationRecoveryBound) {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        const dueAt = this.load('notifNextAt', null);
+        if (dueAt && Date.now() >= dueAt) this.runNotificationCheck();
+        else this.scheduleNotification(false);
+      });
+      this.state.notificationRecoveryBound = true;
+    }
+  },
 
-      document.getElementById('notifModal').classList.add('show');
-      if ('Notification' in window && Notification.permission === 'granted') {
-        new Notification('Daily Productivity Analyzer ⬡', {
-          body: `${label} check-in: What have you accomplished?`,
-        });
-      }
-    }, intervalMs);
+  runNotificationCheck() {
+    if (!this.load('notifEnabled', true)) return;
+    const mins = this.load('notifInterval', 120);
+    const label = this.formatIntervalLabel(mins);
+    document.getElementById('notifInterval').textContent = label;
+
+    const roadmap = this.load('roadmap', null);
+    const notifRow = document.getElementById('notifStudyRow');
+    const topicSel = document.getElementById('notifTopicSelect');
+    if (roadmap) {
+      notifRow.style.display = 'block';
+      topicSel.innerHTML = '';
+      roadmap.phases.flatMap(p => p.topics).filter(t => !t.completed).slice(0, 8).forEach(t => {
+        const opt = document.createElement('option');
+        opt.value = t.id; opt.textContent = t.name;
+        topicSel.appendChild(opt);
+      });
+    } else {
+      notifRow.style.display = 'none';
+    }
+
+    document.getElementById('notifModal').classList.add('show');
+    if (!this.load('pushEnabled', false)) {
+      this.showBrowserNotification(
+        'Daily Productivity Analyzer ⬡',
+        `${label} check-in: What have you accomplished?`
+      );
+    }
+    this.scheduleNotification(true);
+  },
+
+  showBrowserNotification(title, body) {
+    if (!('Notification' in window)) {
+      this.updateNotificationDiagnostic('This browser does not support notifications.');
+      return false;
+    }
+    if (Notification.permission !== 'granted') {
+      this.updateNotificationDiagnostic(`Notification permission is ${Notification.permission}.`);
+      return false;
+    }
+    try {
+      new Notification(title, { body });
+      this.updateNotificationDiagnostic('Notification sent successfully.');
+      return true;
+    } catch (error) {
+      this.updateNotificationDiagnostic(`Notification failed: ${error.message}`);
+      return false;
+    }
+  },
+
+  updateNotificationDiagnostic(message) {
+    const el = document.getElementById('notifDiagnostic');
+    if (el) el.textContent = message;
+  },
+
+  formatIntervalLabel(mins) {
+    const hours = mins / 60;
+    if (mins < 60) return `${mins} minutes`;
+    if (Number.isInteger(hours)) return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+    return `${hours.toFixed(2).replace(/0$/, '')} hours`;
   },
 
   // ============================================================
@@ -1140,9 +1457,9 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
     document.getElementById('saveGeminiKey').addEventListener('click', () => {
       const key = document.getElementById('geminiKey').value.trim();
       if (key && !key.startsWith('•')) {
-        this.save('geminiKey', key);
+        this.state.geminiKey = key;
         document.getElementById('geminiKey').value = '••••••••••••••••';
-        this.showToast('✓ Gemini API key saved!');
+        this.showToast('✓ Gemini API key set for this session!');
       }
     });
     document.getElementById('saveProfile').addEventListener('click', () => {
@@ -1156,18 +1473,49 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
       this.showToast('✓ Profile saved!');
     });
     document.getElementById('requestNotif').addEventListener('click', async () => {
-      if ('Notification' in window) {
-        const perm = await Notification.requestPermission();
-        this.showToast(perm === 'granted' ? '✓ Notifications enabled!' : '⚠ Notifications blocked.');
+      const enabled = await this.enablePushNotifications();
+      if (enabled) {
+        this.save('notifEnabled', true);
+        document.getElementById('notifToggle').checked = true;
+        this.scheduleNotification(true);
       }
+      this.showToast(enabled ? '✓ Push notifications enabled!' : '⚠ Push notifications unavailable.', enabled ? 'success' : 'warn');
+    });
+    document.getElementById('testNotif').addEventListener('click', async () => {
+      const sent = await this.testPushNotification();
+      this.showToast(sent ? '✓ Test notification sent!' : '⚠ Test notification failed.', sent ? 'success' : 'warn');
     });
     document.getElementById('notifToggle').addEventListener('change', e => {
       this.save('notifEnabled', e.target.checked);
-      this.scheduleNotification();
+      if (e.target.checked) {
+        this.scheduleNotification(true);
+        this.enablePushNotifications();
+      } else {
+        this.unsubscribePushNotifications();
+      }
     });
     document.getElementById('reminderInterval').addEventListener('change', e => {
-      this.save('notifInterval', parseInt(e.target.value));
-      this.scheduleNotification();
+      const hours = parseFloat(e.target.value);
+      const mins = Math.max(15, Math.round(hours * 60));
+      if (!Number.isFinite(hours) || hours < 0.25 || hours > 24) {
+        e.target.value = this.load('notifInterval', 120) / 60;
+        return this.showToast('Choose an interval from 0.25 to 24 hours.', 'warn');
+      }
+      this.save('notifInterval', mins);
+      this.scheduleNotification(true);
+      this.syncPushSubscription().catch(error => {
+        this.updateNotificationDiagnostic(`Interval update failed: ${error.message}`);
+      });
+      this.showToast(`✓ Check-ins every ${this.formatIntervalLabel(mins)}.`);
+    });
+    document.getElementById('savePushApi').addEventListener('click', () => {
+      const base = document.getElementById('pushApiBase').value.trim().replace(/\/+$/, '');
+      if (base && !/^https?:\/\//i.test(base)) {
+        return this.showToast('Enter a full API URL including https://.', 'warn');
+      }
+      this.save('pushApiBase', base);
+      this.showToast('✓ Push API URL saved!');
+      this.updateNotificationDiagnostic(base ? `Push API: ${base}` : 'Using the current site for the push API.');
     });
     document.getElementById('exportData').addEventListener('click', () => {
       const data = {};
@@ -1197,10 +1545,16 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
     if (profile.name) document.getElementById('userName').value = profile.name;
     if (profile.role) document.getElementById('userRole').value = profile.role;
     if (profile.goalHours) document.getElementById('dailyGoalHours').value = profile.goalHours;
-    const key = this.load('geminiKey', '');
+    const key = this.state.geminiKey || '';
     document.getElementById('geminiKey').value = key ? '••••••••••••••••' : '';
     document.getElementById('notifToggle').checked = this.load('notifEnabled', true);
-    document.getElementById('reminderInterval').value = this.load('notifInterval', 120);
+    document.getElementById('reminderInterval').value = this.load('notifInterval', 120) / 60;
+    document.getElementById('pushApiBase').value = this.getPushApiBase();
+    this.updateNotificationDiagnostic(
+      'Notification' in window
+        ? `Permission: ${Notification.permission}`
+        : 'This browser does not support notifications.'
+    );
   },
 
   // ============================================================
@@ -1215,7 +1569,7 @@ Create 4-5 phases with 4-6 topics each. Be specific and practical for ${goal}. T
     setTimeout(() => t.classList.remove('show'), 3000);
   },
 
-  state: {}
+  state: { geminiKey: '' }
 };
 
 // ---- BOOT ----

@@ -582,6 +582,64 @@ body {
 .form-select-sm { background: var(--bg3); border: 1px solid var(--card-border); border-radius: var(--radius-sm); padding: .3rem .6rem; color: var(--text); font-family: var(--font-display); font-size: .8rem; outline: none; }
 
 /* =====================
+   REPORTS
+   ===================== */
+.report-controls {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  margin-bottom: 1.25rem;
+  flex-wrap: wrap;
+}
+.report-controls label {
+  color: var(--text2);
+  font-family: var(--font-mono);
+  font-size: .78rem;
+}
+.report-controls .form-select-sm { min-width: 140px; }
+.report-controls .btn-primary { width: auto; padding: .55rem 1rem; }
+.report-summary-card, .report-ai-card { margin-bottom: 1.25rem; }
+.report-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: .75rem;
+  margin-bottom: 1rem;
+}
+.report-metric {
+  background: var(--bg3);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-sm);
+  padding: .8rem;
+  display: flex;
+  flex-direction: column;
+  gap: .25rem;
+}
+.report-metric span {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 1.35rem;
+}
+.report-metric small {
+  color: var(--text2);
+  font-family: var(--font-mono);
+  font-size: .65rem;
+}
+.report-category-summary {
+  color: var(--text2);
+  font-family: var(--font-mono);
+  font-size: .78rem;
+  line-height: 1.6;
+}
+.notif-ai-panel {
+  margin-top: 1rem;
+  padding: .8rem;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-sm);
+  background: var(--bg3);
+  text-align: left;
+}
+
+/* =====================
    MODAL
    ===================== */
 .modal-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.75); backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; z-index: 1000; }
@@ -637,4 +695,5 @@ body {
   .tab-content { padding: 1rem; }
   .top-bar { padding: .8rem 1rem; }
   .splash-title { font-size: 1.1rem; }
+  .report-metrics { grid-template-columns: repeat(2, 1fr); }
 }
