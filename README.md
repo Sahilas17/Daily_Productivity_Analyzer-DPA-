@@ -73,7 +73,7 @@ Browser notifications are available while the app page is open. Reliable notific
 
 ## Closed-browser push notifications on Vercel
 
-The repository includes Vercel serverless APIs, a service worker, and a one-minute cron.
+The repository includes Vercel serverless APIs and a service worker. Vercel Hobby only supports daily cron jobs, so use an external scheduler to preserve custom reminder intervals without upgrading.
 
 1. Install the Vercel CLI and deploy:
    ```bash
@@ -85,7 +85,7 @@ The repository includes Vercel serverless APIs, a service worker, and a one-minu
    - `VAPID_PUBLIC_KEY`
    - `VAPID_PRIVATE_KEY`
    - `VAPID_SUBJECT` — for example `mailto:you@example.com`
-   - `CRON_SECRET` — a long random secret
+   - `CRON_SECRET` — a long random secret; the external scheduler must send it as a Bearer token
    - `APP_URL` — the app URL opened when a notification is clicked
    - `APP_ORIGIN` — the app origin allowed to call the API, for example `https://sahilas17.github.io`
 4. Generate VAPID keys:
@@ -94,10 +94,17 @@ The repository includes Vercel serverless APIs, a service worker, and a one-minu
    ```
 5. In the app's **Settings**, enter the Vercel deployment URL and save it.
 6. Click **Enable Notifications**, then **Send Test Notification**.
+7. In [cron-job.org](https://console.cron-job.org/), create a job:
+   - URL: `https://your-project.vercel.app/api/checkins`
+   - Schedule: every minute
+   - Request method: `GET`
+   - Add request header: `Authorization` with value `Bearer YOUR_CRON_SECRET`
+   - Enable the job
+8. Use the job's **Run now** action and confirm its response is HTTP `200` with JSON such as `{"ok":true,"sent":0,"removed":0}`.
 
 The push API URL must be the Vercel deployment domain, for example `https://your-project.vercel.app`. If the app itself is deployed to Vercel, leave the API URL blank.
 
-Vercel cron frequency depends on your plan. The included cron runs every minute, but a free/Hobby plan may restrict cron frequency. The backend stores each subscription and interval in Vercel KV/Redis.
+The external scheduler checks due subscriptions once per minute; each device receives a push only when its saved interval has elapsed. Keep `CRON_SECRET` private and enter the exact same value in the scheduler's Authorization header. The backend stores subscriptions and their intervals in Vercel KV/Redis.
 
 The key is held in memory only for the current page session and is cleared on reload. A static browser app cannot keep a Gemini key secret from browser scripts; a backend/proxy is required for true server-side secret protection.
 
